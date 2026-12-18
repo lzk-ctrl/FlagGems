@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+from functools import lru_cache
 
 import torch
 import triton
@@ -11,7 +12,7 @@ from flag_gems.ops.zeros import zero_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
-from .mm_w8a8_int8 import _grouped_int8, _launch_prequantized
+from .mm_w8a8_int8 import _prequant_vector
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,10 @@ def _get_int8_config(batch, m, n, k):
         else:
             bm, bn, warps, stages = 128, 128, 4, 2
             group = 8 if n >= 4096 else 1
+    elif m <= 64 and n <= 128 and 128 < k <= 256:
+        # Keep short reductions in one tile and expose more output tiles.
+        bm, bn, warps, stages, group = 16, 16, 2, 1, 1
+        tile_k = 256
     elif m <= 64:
         bm, bn, warps, stages, group = 32, 64, 4, 2, 1
     elif k >= 4096:
@@ -236,65 +241,9 @@ def bmm_w8a8(
     with torch_device_fn.device(activation.device):
         if reduction == 0:
             return zero_(out)
-        if (
-            batch == 1
-            and (rows <= 64 or 72 <= rows <= 512)
-            and columns == 1024
-            and reduction == 4096
-        ):
-            if rows in (16, 24, 32) or rows > 32:
-                if rows > 224:
-                    config = _get_int8_config(batch, rows, columns, reduction)
-                    block_m, block_n = config["BLOCK_M"], config["BLOCK_N"]
-                    block_k = 2 * (config["TILE_K"] or 128)
-                    warps, stages = config["num_warps"], config["num_stages"]
-                    group_m = config["GROUP_M"]
-                else:
-                    block_m = 32 if rows > 32 else 16
-                    block_n = 32 if rows >= 72 else 16
-                    block_k, stages, group_m = 256, 2, 0
-                    warps = 4 if 72 <= rows <= 160 else 2
-                grouped_kernel = (
-                    _parallel_grouped_int8 if 72 <= rows <= 512 else _grouped_int8
-                )
-                epilogue = (
-                    dict(Bias=None, HAS_BIAS=False, A_SCALAR=False, B_SCALAR=False)
-                    if rows < 72
-                    else {}
-                )
-                grouped_kernel[
-                    (triton.cdiv(rows, block_m) * triton.cdiv(columns, block_n),)
-                ](
-                    activation,
-                    weight,
-                    activation_scale,
-                    weight_scale,
-                    out,
-                    rows,
-                    columns,
-                    reduction,
-                    block_m,
-                    block_n,
-                    block_k,
-                    stages,
-                    group_m,
-                    enable_fp_fusion=False,
-                    num_warps=warps,
-                    num_stages=stages,
-                    **epilogue,
-                )
-                return out
-            # Validated B=1 layouts already match the MM kernel's flat storage.
-            return _launch_prequantized(
-                activation,
-                weight,
-                activation_scale,
-                weight_scale,
-                out,
-                rows,
-                columns,
-                reduction,
-                None,
+        if batch == 1 and rows <= 512 and columns == 1024 and reduction == 4096:
+            return launch_projection(
+                activation, weight, activation_scale, weight_scale, out
             )
         config = _get_int8_config(batch, rows, columns, reduction)
         block_m, block_n = config["BLOCK_M"], config["BLOCK_N"]
@@ -332,70 +281,150 @@ def bmm_w8a8(
     return out
 
 
-@libentry()
+@lru_cache(maxsize=8)
+def projection_tickets(device: torch.device, stream: torch.cuda.Stream) -> torch.Tensor:
+    # Stream ordering protects the counters between launches. At most 8 x 16 tiles.
+    return torch.zeros(128, dtype=torch.int32, device=device)
+
+
 @triton.jit
-def _parallel_grouped_int8(
+def projection_dot(A, B, rows, cols, step, acc, BK: tl.constexpr):
+    offsets = step * BK + tl.arange(0, BK)
+    weights = tl.load(B + cols[None, :] * 4096 + offsets[:, None])
+    activations = tl.load(A + rows[:, None] * 4096 + offsets[None, :])
+    return tl.dot(activations, weights, acc, out_dtype=tl.int32)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["M"])
+def projection_bmm(
     A,
     B,
     SA,
     SB,
-    C,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
+    Out,
+    Sums,
+    Tickets,
+    M,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
-    ST: tl.constexpr,
-    GROUP: tl.constexpr,
+    SLICES: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    pm = tl.cdiv(M, BM)
-    pn = tl.cdiv(N, BN)
-    if GROUP == 0:
-        im = pid % pm
-        jn = pid // pm
+    tile = tl.program_id(0)
+    part = tl.program_id(1)
+    row = tile // (1024 // BN) * BM + tl.arange(0, BM)
+    col = tile % (1024 // BN) * BN + tl.arange(0, BN)
+    # Keep full-width loads on the last row tile. Only valid rows are stored.
+    load_row = tl.minimum(row, M - 1)
+    steps: tl.constexpr = 4096 // BK // SLICES
+    extra: tl.constexpr = 4096 // BK % SLICES
+    acc = tl.zeros((BM, BN), tl.int32)
+    if extra and part < extra:
+        acc = projection_dot(A, B, load_row, col, SLICES * steps + part, acc, BK)
+    for step in tl.static_range(steps):
+        acc = projection_dot(A, B, load_row, col, part * steps + step, acc, BK)
+
+    # Pack each MMAC register quartet contiguously for the partial sum exchange.
+    size: tl.constexpr = BM * BN
+    span: tl.constexpr = 32 if BM == 64 else BN
+    blocks = tl.reshape(acc, (BM // 16, 16, BN // span, span // 16, 4, 4))
+    partial = tl.reshape(tl.trans(blocks, 2, 0, 3, 5, 1, 4), (size,))
+    address = Sums + tile * (SLICES * size) + tl.arange(0, size)
+    # The last arrival reduces its peers without spinning on unscheduled work.
+    if part == SLICES - 1:
+        ready = tl.atomic_add(Tickets + tile, 0, sem="acquire") == SLICES - 1
     else:
-        group = pid // (GROUP * pn)
-        first = group * GROUP
-        size = tl.minimum(pm - first, GROUP)
-        im = first + pid % size
-        jn = (pid % (GROUP * pn)) // size
-    rm = im * BM + tl.arange(0, BM)
-    rn = jn * BN + tl.arange(0, BN)
-    rk = tl.arange(0, BK // 2)
-    acc0 = tl.zeros((BM, BN), tl.int32)
-    acc1 = tl.zeros((BM, BN), tl.int32)
-    for start in tl.range(0, tl.cdiv(K, BK), num_stages=ST):
-        k0 = start * BK + rk
-        k1 = BK // 2 + k0
-        a0 = tl.load(
-            A + rm[:, None] * K + k0[None, :],
-            (rm[:, None] < M) & (k0[None, :] < K),
-            other=0,
-        )
-        b0 = tl.load(
-            B + rn[None, :] * K + k0[:, None],
-            (rn[None, :] < N) & (k0[:, None] < K),
-            other=0,
-        )
-        a1 = tl.load(
-            A + rm[:, None] * K + k1[None, :],
-            (rm[:, None] < M) & (k1[None, :] < K),
-            other=0,
-        )
-        b1 = tl.load(
-            B + rn[None, :] * K + k1[:, None],
-            (rn[None, :] < N) & (k1[:, None] < K),
-            other=0,
-        )
-        acc0 = tl.dot(a0, b0, acc0, out_dtype=tl.int32)
-        acc1 = tl.dot(a1, b1, acc1, out_dtype=tl.int32)
-    acc = acc0 + acc1
-    sa = tl.load(SA + rm, rm < M, other=0)
-    sb = tl.load(SB + rn, rn < N, other=0)
+        ready = False
+    if not ready:
+        tl.store(address + part * size, partial)
+        tl.debug_barrier()
+        ticket = tl.atomic_add(Tickets + tile, 1, sem="acq_rel")
+        if ticket != SLICES - 1:
+            return
+    tl.store(Tickets + tile, 0)
+    for peer in tl.static_range(1, SLICES):
+        partial += tl.load(address + ((part + peer) % SLICES) * size)
+    blocks = tl.reshape(partial, (BN // span, BM // 16, span // 16, 4, 16, 4))
+    acc = tl.reshape(tl.trans(blocks, 1, 4, 0, 2, 5, 3), (BM, BN))
+    sa = tl.load(SA + load_row)
+    sb = tl.load(SB + col)
     tl.store(
-        C + rm[:, None] * N + rn[None, :],
+        Out + row[:, None] * 1024 + col[None, :],
         acc.to(tl.float32) * sa[:, None] * sb[None, :],
-        (rm[:, None] < M) & (rn[None, :] < N),
+        row[:, None] < M,
     )
+
+
+def launch_projection(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    rows = activation.shape[1]
+    if rows == 1:
+        _prequant_vector[(1024,)](
+            activation,
+            weight,
+            activation_scale,
+            weight_scale,
+            out,
+            1,
+            1024,
+            4096,
+            1,
+            4096,
+            Bias=None,
+            HAS_BIAS=False,
+            A_SCALAR=True,
+            B_SCALAR=False,
+            enable_fp_fusion=False,
+            num_warps=1,
+            num_stages=1,
+        )
+        return out
+
+    # Smaller grids need more K partitions to keep the compute units busy.
+    if rows <= 16:
+        bm, bn, bk, slices, warps = 16, 16, 256, 3, 1
+    elif rows <= 64:
+        bm, bn, bk, slices, warps = 16, 32, 256, 4, 2
+    elif rows <= 160:
+        bm, bn, bk, slices, warps = 32, 64, 256, 5 if rows <= 128 else 4, 4
+    elif rows <= 224:
+        bm, bn, bk, slices, warps = 32, 64, 128, 4, 2
+    elif rows <= 384:
+        bm, bn, bk, slices, warps = 64, 64, 256, 3, 4
+    elif rows <= 448:
+        bm, bn, bk, slices, warps = 64, 64, 256, 2, 4
+    else:
+        bm, bn, bk, slices, warps = 64, 64, 128, 3, 4
+    tiles = triton.cdiv(rows, bm) * (1024 // bn)
+    device = activation.device
+    sums = torch.empty(tiles * bm * bn * slices, dtype=torch.int32, device=device)
+    if torch_device_fn.is_current_stream_capturing():
+        # Captured graphs can replay on a different stream after cache eviction.
+        tickets = torch.zeros(tiles, dtype=torch.int32, device=device)
+    else:
+        tickets = projection_tickets(device, torch_device_fn.current_stream(device))
+    projection_bmm[(tiles, slices)](
+        activation,
+        weight,
+        activation_scale,
+        weight_scale,
+        out,
+        sums,
+        tickets,
+        rows,
+        bm,
+        bn,
+        bk,
+        slices,
+        num_warps=warps,
+        num_stages=1,
+        kpack=2,
+        enable_fp_fusion=False,
+    )
+    return out

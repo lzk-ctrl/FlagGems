@@ -342,7 +342,13 @@ def test_bmm_w8a8_einsum_shapes(shape):
     torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.01)
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX graph fast paths")
+@pytest.mark.skipif(
+    "bmm_w8a8" not in vars(flag_gems)
+    or not flag_gems.bmm_w8a8.__module__.endswith(
+        ("_metax.ops.bmm_w8a8", "_hygon.ops.bmm_w8a8")
+    ),
+    reason="requires a registered MetaX or Hygon graph fast path",
+)
 @pytest.mark.bmm_w8a8
 @requires_channel_int8_bmm
 @pytest.mark.parametrize("m", [1, 2, 4, 8, 16, 64, 128, 256, 512])
@@ -381,15 +387,14 @@ def test_bmm_w8a8_einsum_graph_full_range(m):
         sb.uniform_(0, scale_limit)
         graph.replay()
         torch.cuda.synchronize()
-        expected = (
-            (
-                torch.bmm(a.cpu().double(), b.cpu().double())
-                * sa.cpu()[:, :, None]
-                * sb.cpu()[:, None, :]
-            )
-            .bfloat16()
-            .to(flag_gems.device)
-        )
+        # INT8 products accumulate exactly before the two FP32 scale factors.
+        acc = torch.bmm(a.cpu().double(), b.cpu().double())
+        if flag_gems.vendor_name == "hygon":
+            expected = acc.float() * sa.cpu()[:, :, None] * sb.cpu()[:, None, :]
+            gems_assert_equal(out.cpu(), expected.bfloat16())
+            continue
+        expected = (acc * sa.cpu()[:, :, None] * sb.cpu()[:, None, :]).bfloat16()
+        expected = expected.to(flag_gems.device)
         torch.testing.assert_close(out, expected, atol=1e-5, rtol=0.01)
 
 
